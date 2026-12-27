@@ -5,7 +5,13 @@ from __future__ import annotations
 import argparse
 
 import torch
-from datasets import Audio
+from pathlib import Path
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from audio_input import read_clip
 
 from eval import build_latent_bundle, choose_device, choose_dtype, clean_prediction
 
@@ -39,10 +45,10 @@ def main() -> None:
     processor = bundle.processor
 
     target_sr = int(getattr(processor.feature_extractor, "sampling_rate", 16000) or 16000)
-    audio = Audio(sampling_rate=target_sr).decode_example({"path": args.audio})
+    audio = read_clip(args.audio, target_sr)
     feat_out = processor.feature_extractor(
-        audio["array"],
-        sampling_rate=audio["sampling_rate"],
+        audio,
+        sampling_rate=target_sr,
         return_attention_mask=True,
     )
     target_dtype = model.thinker.dtype if hasattr(model.thinker, "dtype") else torch.float32

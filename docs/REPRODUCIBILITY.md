@@ -12,7 +12,7 @@ Recommended runtime:
 
 - Python 3.10+
 - CUDA GPU with bfloat16 support for practical speed
-- `qwen-asr>=0.0.6`
+- `qwen-asr==0.0.6` with `transformers==4.57.6`
 
 ## Released Adapter
 
@@ -105,3 +105,100 @@ The sequential comparison runner defaults to the paper-aligned protocol:
 - Results in `results/` are included for transparency and summarization, not as
   a substitute for rerunning evaluation in your environment.
 
+
+## Checking a new run
+
+Run the base and latent modes together. An output directory is created as
+needed. For multiple noise levels, add `--snr-db 0 10` to the FLEURS command
+and check `eval_runs/fleurs_en_us_snr0db.json` and `eval_runs/fleurs_en_us_snr10db.json`
+separately. A single level keeps the requested filename. Noise starts from
+the same seed per mode and configuration. Old noisy runs drew different
+noise across modes, so avoid mixing those comparisons.
+
+```bash
+python3 -S audit_results.py --check-adapter checkpoints/latentASR_adapter.pth
+python3 -S audit_results.py --require-release eval_runs/fleurs_en_us.json
+python3 -S audit_results.py --metric cer --json eval_runs/fleurs_en_us.json
+python -m unittest discover -s tests
+```
+
+The first command hashes the file without loading it. `--require-release`
+checks the recorded hash against `model_metadata.json`. This checks adapter
+identity only. Compare the base revision, dataset revision, split, sample
+limit, decoding parameters, normalization, precision and device independently.
+Keep the two source revisions with your experiment log.
+
+New runs record a digest over ordered indices, sample rates, post-noise
+audio and normalized references for each mode. A mismatch aborts the
+comparison. For each metric, `units_errors_by_sample` contains pairs of
+reference length and edit count in evaluation order. The audit checks the
+counts against the aggregate rates and reports how often errors decreased,
+stayed equal or increased. These counts omit transcripts and audio.
+The checks establish internal consistency. They cannot authenticate a
+modified report or determine statistical significance.
+
+Use `--print-samples 0` to suppress example transcripts in the console.
+Audio is decoded through SoundFile and resampled with SciPy. Compare both
+modes in the same run when changing decoders.
+
+The default `english` setting applies the legacy contraction rules. If you
+supply `english_normalizer.json` beside `eval.py`, Transformers uses its
+English spelling map. Without a local map, the old remote lookup could
+fail silently. The evaluator now warns and consistently uses
+`BasicTextNormalizer` plus those contraction rules. `--text-normalizer basic`
+omits the extra rewrite. Check `normalizer_class`, `english_contractions`
+and `normalizer_mapping_sha256` before comparing runs.
+
+## Replicating the CPU evaluation
+
+The separate results under `results/replication_cpu/` use the
+[Qwen3-ASR-0.6B snapshot](https://huggingface.co/Qwen/Qwen3-ASR-0.6B/tree/5eb144179a02acc5e5ba31e748d22b0cf3e303b0)
+and the released `checkpoints/latentASR_adapter.pth`. For FLEURS use the
+[en_us test parquet](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/parquet-data/en_us).
+See `model_revision`, `dataset_revision`, `parquet_sha256`, `versions`
+and `inference_files_sha256` in the result for the exact inputs.
+
+1. Use the main evaluation command above with the pinned local model directory
+   as `--model-id`. Supply the test parquet in split order. The original CPU
+   run used a local Hugging Face dataset directory `google/fleurs/` with
+   `parquet-data/en_us/test-00000-of-00001.parquet` and the following
+   `README.md` front matter. Run from the directory containing `google/`,
+   referring to the evaluator and adapter by absolute path if necessary.
+
+   ```yaml
+   ---
+   configs:
+   - config_name: en_us
+     data_files:
+     - split: test
+       path: parquet-data/en_us/test-00000-of-00001.parquet
+   ---
+   ```
+
+2. Add `--streaming --device cpu --dtype float32 --max-new-tokens 128 --print-samples 0`.
+   Use `OMP_NUM_THREADS=3`, the default seed 42, no local spelling map,
+   default language hint and the English contraction rules. Record the actual
+   normalizer class. Hardware and library changes can affect decoding.
+3. Run the following check with the evaluation dependencies installed. It
+   reads the local parquet once without loading model weights. It checks the
+   file digest, decoded inputs in order, reference word counts and group mapping.
+
+   ```sh
+   python verify_replication.py results/replication_cpu/fleurs_en_us.json google/fleurs/parquet-data/en_us/test-00000-of-00001.parquet
+   ```
+
+The archived JSON replaces absolute filenames with portable identifiers.
+Each sample's `[reference units, errors]` comes from the alignment. After
+the run, the same parquet was streamed again, checking its waveform and
+reference digest against both modes. `resampling.groups` assigns a number
+in order of first occurrence to each value of `resampling.group_by`. For
+FLEURS this is `id`, shared by readings of the same text.
+
+The optional `--bootstrap` audit requires one configuration with those
+labels. Each of 10,000 draws (Python random seed 42) resamples as many
+groups as observed with replacement, taking both modes together. It
+divides the sum of latent minus base errors by all reference units drawn
+and multiplies by 100. Endpoints use linearly interpolated 2.5th and
+97.5th percentiles. They describe uncertainty conditional on this run,
+grouping and checkpoint. They do not cover training variation, model
+selection or comparisons across multiple benchmarks.

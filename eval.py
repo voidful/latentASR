@@ -32,21 +32,25 @@ Example:
 
 import argparse
 import gc
+import hashlib
 import itertools
 import json
 import os
 import re
 import unicodedata
+import warnings
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 from datasets import Audio, get_dataset_config_names, load_dataset
-from jiwer import cer, wer
 from tqdm import tqdm
 
 from qwen_asr import Qwen3ASRModel  # type: ignore
+from audio_input import read_clip
+from evaluation_evidence import checkpoint_hash, paired_evidence, score_pairs, update_inputs
 from model import LatentQwenASR
 from utils import set_seed
 
@@ -636,7 +640,7 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Add Gaussian noise to audio at specified SNR levels (dB). "
             "Can specify multiple values, e.g. --snr-db 20 10 5. "
-            "Each SNR level will be evaluated as a separate row. "
+            "Multiple levels create separate <stem>_snr<level>db.json files. "
             "If not set, no noise is added."
         ),
     )
@@ -828,7 +832,7 @@ def resolve_language_configs(
 
 
 def resolve_configs(dataset_name: str, config_arg: str, all_configs: bool, max_configs: int) -> List[str]:
-    available_configs = get_dataset_config_names(dataset_name, trust_remote_code=True)
+    available_configs = get_dataset_config_names(dataset_name)
     available_set = set(available_configs)
     preset = get_dataset_preset(dataset_name)
     alias_raw = preset.get("config_aliases", {})
@@ -1332,36 +1336,23 @@ def build_text_normalizer(kind: str):
     if kind == "simple":
         return _SimpleTextNormalizer()
 
+    from transformers.models.whisper.english_normalizer import BasicTextNormalizer, EnglishTextNormalizer
+
     if kind == "basic":
-        try:
-            from transformers.models.whisper.english_normalizer import BasicTextNormalizer
-            return BasicTextNormalizer()
-        except Exception:
-            return _SimpleTextNormalizer()
+        return BasicTextNormalizer()
 
-    try:
-        # We use the standard Whisper English normalizer for English-heavy legacy runs.
-        from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
-        import json, urllib.request, os
+    # The old remote mapping URL returned 404 and silently selected Basic.
+    # Keep that default scoring path reproducible even when running offline.
+    mapping_path = Path(__file__).with_name("english_normalizer.json")
+    if mapping_path.is_file():
+        return EnglishTextNormalizer(json.loads(mapping_path.read_text(encoding="utf-8")))
+    warnings.warn(
+        "No local english_normalizer.json. Using BasicTextNormalizer plus the "
+        "legacy English contraction rules. See docs/REPRODUCIBILITY.md.",
+        stacklevel=2,
+    )
+    return BasicTextNormalizer()
 
-        mapping_path = os.path.join(os.path.dirname(__file__), "english_normalizer.json")
-        if not os.path.exists(mapping_path):
-            url = "https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/whisper/english_normalizer.json"
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            with open(mapping_path, "w") as f:
-                json.dump(data, f)
-        else:
-            with open(mapping_path, "r") as f:
-                data = json.load(f)
-        return EnglishTextNormalizer(data)
-    except Exception:
-        try:
-            from transformers.models.whisper.english_normalizer import BasicTextNormalizer
-            return BasicTextNormalizer()
-        except Exception:
-            return _SimpleTextNormalizer()
 
 def normalize_text(text: str) -> str:
     global _global_normalizer
@@ -1407,7 +1398,7 @@ def clean_prediction(text: str) -> str:
 
 
 @torch.no_grad()
-def add_noise_at_snr(waveform: np.ndarray, snr_db: float) -> np.ndarray:
+def add_noise_at_snr(waveform: np.ndarray, snr_db: float, rng=None) -> np.ndarray:
     """Add Gaussian noise to a waveform at a target Signal-to-Noise Ratio (dB).
     
     SNR_dB = 10 * log10(P_signal / P_noise)
@@ -1418,10 +1409,13 @@ def add_noise_at_snr(waveform: np.ndarray, snr_db: float) -> np.ndarray:
     if signal_power < 1e-10:  # silence guard
         return waveform
     noise_power = signal_power / (10.0 ** (snr_db / 10.0))
-    noise = np.random.normal(0, np.sqrt(noise_power), waveform.shape)
+    if rng is None:
+        rng = np.random.default_rng()
+    noise = rng.normal(0, np.sqrt(noise_power), waveform.shape)
     return (waveform + noise).astype(waveform.dtype)
 
 
+@torch.no_grad()
 def evaluate_config(
     model: LatentQwenASR,
     processor: any,
@@ -1441,12 +1435,12 @@ def evaluate_config(
     snr_db: Optional[float] = None,
     print_gate_skips: bool = False,
     streaming: bool = False,
+    noise_seed: int = 42,
 ) -> Dict[str, any]:
     raw_ds = load_dataset(
         dataset_name,
         config_name,
         split=split,
-        trust_remote_code=True,
         streaming=streaming,
     )
     known_total: Optional[int]
@@ -1467,11 +1461,14 @@ def evaluate_config(
             f"Columns: {column_names}"
         )
     target_sampling_rate = int(getattr(processor.feature_extractor, "sampling_rate", 0) or 0)
-    if target_sampling_rate > 0 and audio_column is not None:
-        raw_ds = raw_ds.cast_column(audio_column, Audio(sampling_rate=target_sampling_rate))
+    if audio_column is not None and isinstance((getattr(raw_ds, "features", None) or {}).get(audio_column), Audio):
+        raw_ds = raw_ds.cast_column(audio_column, Audio(decode=False))
 
     preds: List[str] = []
     refs: List[str] = []
+    input_digest = hashlib.sha256()
+    # Restart the stream per mode so comparisons use the same noise samples.
+    noise_rng = np.random.default_rng(noise_seed)
     shown = 0
     skipped = 0
     reasoned = 0
@@ -1525,18 +1522,17 @@ def evaluate_config(
             continue
 
         audio = sample.get(audio_column)
-        if not isinstance(audio, dict) or "array" not in audio or "sampling_rate" not in audio:
+        if audio is None:
             skipped += 1
             continue
-
-        audio_array = np.array(audio["array"], dtype=np.float64)
+        audio_array = read_clip(audio, target_sampling_rate or 16000)
         if snr_db is not None:
-            audio_array = add_noise_at_snr(audio_array, snr_db)
+            audio_array = add_noise_at_snr(audio_array, snr_db, noise_rng)
 
         target_dtype = model.thinker.dtype if hasattr(model.thinker, "dtype") else torch.float32
         feat_out = processor.feature_extractor(
             audio_array,
-            sampling_rate=audio["sampling_rate"],
+            sampling_rate=target_sampling_rate or 16000,
             return_attention_mask=True,
         )
         feats = torch.tensor(feat_out.input_features[0], dtype=target_dtype, device=model.base_model.device).unsqueeze(0)
@@ -1605,6 +1601,7 @@ def evaluate_config(
 
         preds.append(pred_norm)
         refs.append(ref_norm)
+        update_inputs(input_digest, i, audio_array, target_sampling_rate or 16000, ref_norm)
 
         # Always print if it was skipped (N=0 from Gate) OR if under the print limit
         is_skipped_lr = stats.get("skipped", False)
@@ -1715,18 +1712,7 @@ def evaluate_config(
         print(f"{'='*60}\n")
 
     if not refs:
-        return {
-            "config": config_name,
-            "mode": mode_name,
-            "language_hint": effective_language_hint,
-            "text_column": text_column,
-            "samples_total": total if total > 0 else seen,
-            "samples_used": 0,
-            "samples_skipped": skipped,
-            "samples_reasoned": reasoned,
-            "wer": 1.0,
-            "cer": 1.0,
-        }
+        raise ValueError(f"No usable reference/audio pairs in {dataset_name}/{config_name} ({mode_name})")
 
     return {
         "config": config_name,
@@ -1737,8 +1723,7 @@ def evaluate_config(
         "samples_used": len(refs),
         "samples_skipped": skipped,
         "samples_reasoned": reasoned,
-        "wer": float(wer(refs, preds)),
-        "cer": float(cer(refs, preds)),
+        **score_pairs(refs, preds, input_digest),
     }
 
 
@@ -1808,6 +1793,22 @@ def release_model(bundle: Optional[ModelBundle]) -> None:
 
 def main() -> None:
     args = parse_args()
+    levels = args.snr_db or []
+    if not all(np.isfinite(level) for level in levels) or len(levels) != len(set(levels)):
+        raise ValueError("Specify distinct finite SNR levels")
+    for level in levels or [None]:
+        run = argparse.Namespace(**vars(args))
+        run.snr_db = level
+        if level is not None:
+            label = str(level).removesuffix(".0")
+            print(f"Evaluating SNR {label} dB")
+            if len(levels) > 1 and args.output_json:
+                path = Path(args.output_json)
+                run.output_json = str(path.with_name(f"{path.stem}_snr{label}db{path.suffix or '.json'}"))
+        run_evaluation(run)
+
+
+def run_evaluation(args: argparse.Namespace) -> None:
     set_seed(args.seed)
     configure_text_normalizer(args.text_normalizer)
 
@@ -1840,6 +1841,8 @@ def main() -> None:
         raise FileNotFoundError(
             f"--latent-ckpt expects a .pth file, got: {args.latent_ckpt}"
         )
+    adapter_sha = checkpoint_hash(args.latent_ckpt) if run_latent_reasoning else None
+    latent_tokens = None
     if run_prompt_tuning and not is_path_file_or_dir(args.prompt_tuning_ckpt):
         raise FileNotFoundError(
             f"--prompt-tuning-ckpt path not found: {args.prompt_tuning_ckpt}"
@@ -1911,7 +1914,8 @@ def main() -> None:
                     disable_language_hint=args.no_language_hint,
                     num_beams=args.num_beams,
                     dynamic_halt_threshold=args.dynamic_halt_threshold,
-                    snr_db=args.snr_db[0] if args.snr_db else None,
+                    snr_db=args.snr_db,
+                    noise_seed=args.seed,
                     print_gate_skips=args.print_gate_skips,
                     streaming=args.streaming,
                 )
@@ -1954,7 +1958,8 @@ def main() -> None:
                     disable_language_hint=args.no_language_hint,
                     num_beams=args.num_beams,
                     dynamic_halt_threshold=args.dynamic_halt_threshold,
-                    snr_db=args.snr_db[0] if args.snr_db else None,
+                    snr_db=args.snr_db,
+                    noise_seed=args.seed,
                     print_gate_skips=args.print_gate_skips,
                     streaming=args.streaming,
                 )
@@ -1997,7 +2002,8 @@ def main() -> None:
                     disable_language_hint=args.no_language_hint,
                     num_beams=args.num_beams,
                     dynamic_halt_threshold=args.dynamic_halt_threshold,
-                    snr_db=args.snr_db[0] if args.snr_db else None,
+                    snr_db=args.snr_db,
+                    noise_seed=args.seed,
                     print_gate_skips=args.print_gate_skips,
                     streaming=args.streaming,
                 )
@@ -2039,7 +2045,8 @@ def main() -> None:
                     disable_language_hint=args.no_language_hint,
                     num_beams=args.num_beams,
                     dynamic_halt_threshold=args.dynamic_halt_threshold,
-                    snr_db=args.snr_db[0] if args.snr_db else None,
+                    snr_db=args.snr_db,
+                    noise_seed=args.seed,
                     print_gate_skips=args.print_gate_skips,
                     streaming=args.streaming,
                 )
@@ -2064,6 +2071,7 @@ def main() -> None:
                 device=device,
                 dtype=dtype,
             )
+            latent_tokens = latent_reasoning_bundle.model.n_latent
             for cfg in configs:
                 language_hint = resolve_language_hint(dataset_name, cfg)
                 out = evaluate_config(
@@ -2082,7 +2090,8 @@ def main() -> None:
                     disable_language_hint=args.no_language_hint,
                     num_beams=args.num_beams,
                     dynamic_halt_threshold=args.dynamic_halt_threshold,
-                    snr_db=args.snr_db[0] if args.snr_db else None,
+                    snr_db=args.snr_db,
+                    noise_seed=args.seed,
                     print_gate_skips=args.print_gate_skips,
                     streaming=args.streaming,
                 )
@@ -2119,6 +2128,10 @@ def main() -> None:
         )
         row = {
             "config": cfg,
+            "evidence": paired_evidence(
+                cfg, base_model=base, baseline_ft=ft, prompt_tuning=prompt,
+                lora_r16=lora, latent_reasoning=lat,
+            ),
             "samples_total": int(
                 max(
                     base.get("samples_total", 0),
@@ -2312,6 +2325,15 @@ def main() -> None:
 
     if args.output_json:
         payload = {
+            "evidence_version": 1,
+            "latent_checkpoint_sha256": adapter_sha,
+            "n_latent": latent_tokens,
+            "seed": args.seed,
+            "snr_db": args.snr_db,
+            "dynamic_halt_threshold": args.dynamic_halt_threshold,
+            "max_samples_per_config": args.max_samples_per_config,
+            "max_new_tokens": args.max_new_tokens,
+            "num_beams": args.num_beams,
             "model_id": args.model_id,
             "dataset_name": dataset_name,
             "dataset_name_input": args.dataset_name,
@@ -2319,6 +2341,16 @@ def main() -> None:
             "configs": configs,
             "streaming": args.streaming,
             "text_normalizer": args.text_normalizer,
+            "normalizer_class": type(_global_normalizer).__name__,
+            "english_contractions": args.text_normalizer == "english",
+            "normalizer_mapping_sha256": (
+                hashlib.sha256(Path(__file__).with_name("english_normalizer.json").read_bytes()).hexdigest()
+                if type(_global_normalizer).__name__ == "EnglishTextNormalizer" else None
+            ),
+            "device": str(device),
+            "dtype": str(dtype),
+            "prompt_template": args.prompt_template,
+            "disable_language_hint": args.no_language_hint,
             "base_model_enabled": run_base_model,
             "baseline_checkpoint": args.baseline_ckpt,
             "prompt_tuning_checkpoint": args.prompt_tuning_ckpt,
@@ -2328,6 +2360,7 @@ def main() -> None:
             "rows": merged_rows,
             "summary": summary,
         }
+        Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)
         with open(args.output_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         print(f"\nSaved JSON: {args.output_json}")

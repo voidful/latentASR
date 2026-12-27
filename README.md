@@ -44,16 +44,42 @@ predicts whether further latent computation is useful and halts dynamically.
 The frozen ASR backbone is never updated in the LatentASR setting. The adapter
 has 5,251,077 trainable parameters.
 
+## Check the reported numbers offline
+
+Recompute the clean English result for the **released adapter** using
+the Python standard library. No model download is needed.
+
+```bash
+python3 -S audit_results.py --require-release --bootstrap results/replication_cpu/fleurs_en_us.json
+```
+
+In this separate CPU evaluation, FLEURS word errors fell from 703 to 695
+over 14,490 reference words (4.851622% to 4.796411%). The paired 95%
+bootstrap interval for the change includes zero. Read the
+[replication and its limits](docs/RESULTS.md#independent-cpu-evaluation)
+before interpreting the difference. Use `--json` for machine-readable
+comparisons or `--metric cer` to switch metrics. Negative means lower error.
+
+To inspect the older results, run `python3 -S audit_results.py`.
+
+The two bundled `main_*.json` files are **auxiliary** runs using
+`n4_epoch10.pth`. For example, FLEURS WER changes from 4.899931% to
+4.858523% (−0.041408 percentage points). The paper reports 4.776% for a
+different checkpoint. See [what can be verified](docs/RESULTS.md).
+
 ## Install
 
 ```bash
-git clone https://huggingface.co/voidful/latentASR
+git clone https://github.com/voidful/latentASR.git
 cd latentASR
+git lfs pull --include=checkpoints/latentASR_adapter.pth
+python3 -S audit_results.py --check-adapter checkpoints/latentASR_adapter.pth
 python -m pip install -r requirements.txt
 ```
 
-The code expects the `qwen-asr` package, which provides
-`Qwen3ASRModel.from_pretrained`.
+Install [Git LFS](https://git-lfs.com/) before fetching the adapter. Check
+its hash before loading. Use a clean environment with Python 3.10+ and
+the matching `qwen-asr` and `transformers` versions in `requirements.txt`.
 
 ## Quick Evaluation
 
@@ -73,7 +99,12 @@ python eval.py \
   --output-json eval_runs/fleurs_en_us.json
 ```
 
-Use `--max-samples-per-config 100` for a quick smoke test.
+Start with `--max-samples-per-config 2` for a smoke test. Add `--streaming`
+for a sequential read or `--device cpu --dtype float32` for CPU inference.
+Check the saved comparison with
+`python3 -S audit_results.py --require-release eval_runs/fleurs_en_us.json`.
+See [input matching and scoring](docs/REPRODUCIBILITY.md#checking-a-new-run)
+before comparing these values with historical results.
 
 ## Single-File Transcription
 
