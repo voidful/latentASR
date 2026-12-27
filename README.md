@@ -46,16 +46,18 @@ has 5,251,077 trainable parameters.
 
 ## Check the reported numbers offline
 
-Recompute the clean English result for the **released adapter** using
+Recompute both clean English results for the **released adapter** using
 the Python standard library. No model download is needed.
 
 ```bash
-python3 -S audit_results.py --require-release --bootstrap results/replication_cpu/fleurs_en_us.json
+python3 -S audit_results.py --require-release --bootstrap results/replication_cpu/*.json
 ```
 
 In this separate CPU evaluation, FLEURS word errors fell from 703 to 695
-over 14,490 reference words (4.851622% to 4.796411%). The paired 95%
-bootstrap interval for the change includes zero. Read the
+over 14,490 reference words (4.851622% to 4.796411%). On VoxPopuli,
+word errors fell from 3,970 to 3,964 over 44,437 words (8.933996% to
+8.920494%), even though more clips regressed than improved. **Both
+paired 95% intervals include zero.** Read the
 [replication and its limits](docs/RESULTS.md#independent-cpu-evaluation)
 before interpreting the difference. Use `--json` for machine-readable
 comparisons or `--metric cer` to switch metrics. Negative means lower error.

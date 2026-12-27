@@ -134,6 +134,19 @@ comparison. For each metric, `units_errors_by_sample` contains pairs of
 reference length and edit count in evaluation order. The audit checks the
 counts against the aggregate rates and reports how often errors decreased,
 stayed equal or increased. These counts omit transcripts and audio.
+
+The `--json` output keeps two questions separate. Each `error_counts` entry
+lists edits (substitutions + deletions + insertions) for one configuration
+and the number of reference words for WER or characters for CER. Its
+`delta_errors` is latent minus baseline. The `paired_errors` object counts
+utterances with fewer, equal or more edits. A single utterance can change
+by several edits. `paired_edit_totals` sums the magnitudes of the
+decreases and increases across the corresponding clips. For example,
+31 fewer edits across 18 clips and 25 more across 22 clips give a net
+decrease of six. Older rate-only files return `null` for all three fields.
+For multiple configurations the displayed rate still weights each
+configuration by sample count. Do not divide pooled edits by pooled units
+to reconstruct this weighted rate.
 The checks establish internal consistency. They cannot authenticate a
 modified report or determine statistical significance.
 
@@ -155,6 +168,7 @@ The separate results under `results/replication_cpu/` use the
 [Qwen3-ASR-0.6B snapshot](https://huggingface.co/Qwen/Qwen3-ASR-0.6B/tree/5eb144179a02acc5e5ba31e748d22b0cf3e303b0)
 and the released `checkpoints/latentASR_adapter.pth`. For FLEURS use the
 [en_us test parquet](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/parquet-data/en_us).
+For VoxPopuli use the [English test parquet](https://huggingface.co/datasets/facebook/voxpopuli/tree/42f01879c780b4a2e90ec0b4f616c2ece526e4f1/en).
 See `model_revision`, `dataset_revision`, `parquet_sha256`, `versions`
 and `inference_files_sha256` in the result for the exact inputs.
 
@@ -175,6 +189,11 @@ and `inference_files_sha256` in the result for the exact inputs.
    ---
    ```
 
+   For VoxPopuli use `--dataset-name facebook/voxpopuli --configs en`. In
+   `facebook/voxpopuli/README.md` use the same front matter with
+   `config_name: en` and `path: en/test-00000-of-00001.parquet`. Start in
+   the directory containing `facebook/`. Use separate output paths.
+
 2. Add `--streaming --device cpu --dtype float32 --max-new-tokens 128 --print-samples 0`.
    Use `OMP_NUM_THREADS=3`, the default seed 42, no local spelling map,
    default language hint and the English contraction rules. Record the actual
@@ -185,6 +204,7 @@ and `inference_files_sha256` in the result for the exact inputs.
 
    ```sh
    python verify_replication.py results/replication_cpu/fleurs_en_us.json google/fleurs/parquet-data/en_us/test-00000-of-00001.parquet
+   python verify_replication.py results/replication_cpu/voxpopuli_en.json facebook/voxpopuli/en/test-00000-of-00001.parquet
    ```
 
 The archived JSON replaces absolute filenames with portable identifiers.
@@ -192,7 +212,9 @@ Each sample's `[reference units, errors]` comes from the alignment. After
 the run, the same parquet was streamed again, checking its waveform and
 reference digest against both modes. `resampling.groups` assigns a number
 in order of first occurrence to each value of `resampling.group_by`. For
-FLEURS this is `id`, shared by readings of the same text.
+FLEURS this is `id`, shared by readings of the same text. VoxPopuli uses
+`speaker_id` to keep all clips of each speaker together. Only anonymous
+group indices are included in the archived results.
 
 The optional `--bootstrap` audit requires one configuration with those
 labels. Each of 10,000 draws (Python random seed 42) resamples as many

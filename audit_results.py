@@ -71,6 +71,20 @@ def check_evidence(row, metric):
     return changes
 
 
+def error_counts(row, metric):
+    """Summarize a validated pair without pooling differently weighted configurations."""
+    def totals(mode):
+        return row["evidence"][mode][metric]
+
+    def errors(mode):
+        parts = totals(mode)
+        return sum(parts[name] for name in ("substitutions", "deletions", "insertions"))
+
+    base, latent = errors("base_model"), errors("latent_reasoning")
+    return {"config": row["config"], "reference_units": totals("base_model")["reference_units"],
+            "baseline_errors": base, "latent_errors": latent, "delta_errors": latent - base}
+
+
 def compare(data, metric="wer", require_release=False):
     if not isinstance(data, dict) or metric not in ("wer", "cer"):
         raise ValueError("Expected an eval.py JSON object and either wer or cer")
@@ -131,6 +145,11 @@ def compare(data, metric="wer", require_release=False):
         "release_hash_matches": released if sha else None,
         "evidence": "counts and input hashes" if all(verified) else "aggregate rates only",
         "snr_db": data.get("snr_db"),
+        "error_counts": [error_counts(row, metric) for row in rows] if all(verified) else None,
+        "paired_edit_totals": {
+            "decreases": -sum(x for x in changes if x < 0),
+            "increases": sum(x for x in changes if x > 0),
+        } if changes else None,
         "paired_errors": {
             "fewer": sum(x < 0 for x in changes),
             "same": changes.count(0),
@@ -228,9 +247,15 @@ def main():
         print(f"  {row['checkpoint']} | {row['evidence']}")
         if row["snr_db"] is not None:
             print(f"  SNR {row['snr_db']:g} dB")
+        unit = "words" if row["metric"] == "wer" else "characters"
+        for item in row["error_counts"] or []:
+            print(f"  {item['config']} errors: {item['baseline_errors']} -> {item['latent_errors']} "
+                  f"({item['delta_errors']:+d}) over {item['reference_units']} reference {unit}")
         if row["paired_errors"]:
             counts = row["paired_errors"]
             print(f"  Samples with fewer/same/more errors: {counts['fewer']}/{counts['same']}/{counts['more']}")
+            totals = row["paired_edit_totals"]
+            print(f"  Edits across those samples: {totals['decreases']} fewer, {totals['increases']} more")
         if "bootstrap" in row:
             block = row["bootstrap"]
             low, high = block["percentile_95_pp"]

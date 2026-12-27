@@ -2,7 +2,7 @@
 
 This release includes JSON and Markdown outputs under `results/`. The most
 important caveat is that the clean benchmark gains are single-run directional
-point estimates, not statistically established improvements.
+point estimates. Their statistical reliability remains uncertain.
 
 ## Independent CPU evaluation
 
@@ -16,17 +16,32 @@ the earlier auxiliary runs are kept separately below.
 | | Latent WER | 695 / 14,490 | 4.796411% | −0.055210 pp |
 | | Base CER | 1,940 / 83,791 | 2.315284% | |
 | | Latent CER | 1,907 / 83,791 | 2.275901% | −0.039384 pp |
+| [VoxPopuli en](../results/replication_cpu/voxpopuli_en.json) | Base WER | 3,970 / 44,437 | 8.933996% | |
+| | Latent WER | 3,964 / 44,437 | 8.920494% | −0.013502 pp |
+| | Base CER | 14,976 / 257,493 | 5.816080% | |
+| | Latent CER | 14,951 / 257,493 | 5.806371% | −0.009709 pp |
 
-The FLEURS adapter had fewer word errors on 10 clips, the same number
-on 631 and more on 6. The 647 clips cover 350 distinct transcription
-IDs. Resampling those IDs together gives a 95% percentile interval of
-**[−0.165761, +0.046077] pp** for WER and **[−0.126193, +0.038127] pp**
-for CER. Both include zero. A lower point estimate here does not establish
-a reliable gain. Text grouping does not control for shared speakers.
+**A lower error rate can coexist with more clips getting worse.** On
+VoxPopuli, 18 clips accounted for 31 fewer word edits, 22 clips accounted
+for 25 more and 1,802 had unchanged counts. That leaves six fewer word
+edits in total. An unchanged count does not imply an identical transcript.
+On FLEURS, 10 clips had 17 fewer word edits in total, 6 had 9 more and
+631 had unchanged counts.
+
+| Paired groups | Clips | WER change, 95% interval (pp) | CER change, 95% interval (pp) |
+| --- | ---: | ---: | ---: |
+| FLEURS, 350 transcription IDs | 647 | [−0.165761, +0.046077] | [−0.126193, +0.038127] |
+| VoxPopuli, 286 speaker IDs | 1,842 | [−0.062576, +0.032716] | [−0.047006, +0.023553] |
+
+Each interval uses 10,000 paired group bootstrap draws. **All four
+intervals include zero.** The two lower WER point estimates do not
+establish a reliable gain. Grouping by text leaves possible dependence
+between clips from the same speaker. Grouping by speaker leaves possible
+dependence across speakers in the same debate.
 
 ```sh
-python3 -S audit_results.py --require-release --bootstrap results/replication_cpu/fleurs_en_us.json
-python3 -S audit_results.py --require-release --bootstrap --metric cer results/replication_cpu/fleurs_en_us.json
+python3 -S audit_results.py --require-release --bootstrap results/replication_cpu/*.json
+python3 -S audit_results.py --require-release --bootstrap --metric cer results/replication_cpu/*.json
 ```
 
 The test counts, input hashes and grouping can be checked independently.

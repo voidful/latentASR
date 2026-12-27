@@ -46,6 +46,8 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(result["samples"], count)
             self.assertAlmostEqual(result["delta_pp"], expected, places=6)
             self.assertIsNone(result["paired_errors"])
+            self.assertIsNone(result["error_counts"])
+            self.assertIsNone(result["paired_edit_totals"])
             with self.assertRaises(ValueError):
                 compare(record, require_release=True)
 
@@ -54,6 +56,38 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result["delta_pp"], -25)
         self.assertEqual(result["relative_pct"], -100)
         self.assertEqual(result["paired_errors"], {"fewer": 1, "same": 1, "more": 0})
+
+    def test_error_counts_preserve_configuration_denominators(self):
+        data = paired()
+        other = paired()["rows"][0]
+        other.update(config="bb", base_model_wer=0.125, latent_reasoning_wer=0.25)
+        for mode, errors in (("base_model", 1), ("latent_reasoning", 2)):
+            other["evidence"][mode]["wer"].update(
+                substitutions=0, deletions=1, insertions=errors - 1,
+                reference_units=8, units_errors_by_sample=[[5, errors], [3, 0]])
+        data["rows"].append(other)
+        data["configs"].append("bb")
+        data["summary"] = {"base_model_weighted_wer": 0.1875, "latent_reasoning_weighted_wer": 0.125}
+        result = compare(data)
+        self.assertEqual(result["delta_pp"], -6.25)
+        self.assertEqual(result["error_counts"], [
+            dict(config="aa", reference_units=4, baseline_errors=1, latent_errors=0, delta_errors=-1),
+            dict(config="bb", reference_units=8, baseline_errors=1, latent_errors=2, delta_errors=1),
+        ])
+
+    def test_release_counts_and_changes(self):
+        # One changed clip can contribute multiple edits. More clips can
+        # regress even when the pooled rate is lower.
+        for filename, expected in [("fleurs_en_us", (703, 695, 17, 9, 10, 6)),
+                                   ("voxpopuli_en", (3970, 3964, 31, 25, 18, 22))]:
+            path = Path(__file__).resolve().parents[1] / "results" / "replication_cpu" / f"{filename}.json"
+            result = compare(json.loads(path.read_text()), "wer", require_release=True)
+            counts, = result["error_counts"]
+            edits = result["paired_edit_totals"]
+            clips = result["paired_errors"]
+            self.assertEqual((counts["baseline_errors"], counts["latent_errors"],
+                              edits["decreases"], edits["increases"],
+                              clips["fewer"], clips["more"]), expected)
 
     def test_paired_resampling(self):
         data = paired()
