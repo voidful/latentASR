@@ -25,6 +25,8 @@ adapter and value head on top of a frozen `Qwen/Qwen3-ASR-0.6B` backbone.
 The released checkpoint is an adapter-only artifact. It does not redistribute
 the Qwen3-ASR base weights.
 
+[Examples](examples) · [Audio input](audio_input.py) · [Evaluation](eval.py) · [Result audit](audit_results.py)
+
 ## What Is Included
 
 - Core model/training/evaluation code: `model.py`, `train.py`, `eval.py`.
